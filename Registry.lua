@@ -1,6 +1,6 @@
 local _, ns = ...
-ns.schema = 3
-ns.catalogVersion = 3
+ns.schema = 4
+ns.catalogVersion = 4
 ns.categories = {
     {"general", "General", "INV_Misc_Book_09", "Legend of Azeroth"},
     {"combat", "Combat", "INV_Sword_04", "The Slayer"},
@@ -26,7 +26,7 @@ ns.prestigeRanks={
     {name="Veteran",points=500,icon="INV_Shield_05",color={.46,.73,.99}},
     {name="Elite",points=1000,icon="INV_Sword_04",color={.72,.52,.98}},
     {name="Master",points=2000,icon="INV_Misc_Gem_01",color={1,.78,.36}},
-    {name="Champion",points=3000,icon="INV_Misc_Trophy_01",color={1,.62,.28}},
+    {name="Champion",points=3000,icon="INV_BannerPVP_02",color={1,.62,.28}},
     {name="Legendary",points=4000,icon="INV_Crown_01",color={1,.48,.20}},
     {name="Immortal",points=5000,icon="INV_Misc_Gem_Diamond_02",color={.98,.88,.56}},
 }
@@ -229,6 +229,135 @@ secretStat("barecity","Major cities visited without chest, leg or foot gear")
 secret("barecity",1,"Dress Code? Never Heard of It","Visit a major faction city with your chest, legs and feet slots empty.",10,"INV_Misc_Map_01")
 secretStat("travelrush","Distinct outdoor maps visited within ten minutes")
 secret("travelrush",5,"Are We There Yet?","Visit %d outdoor maps within ten minutes.",10,"INV_Misc_Map_01")
+
+-- Specific PvE milestones use NPC IDs for outdoor enemies and DungeonEncounter
+-- IDs for group encounters. The latter are from the Forever 1.60.1.71542
+-- DungeonEncounter table (https://wago.tools/db2/DungeonEncounter).
+ns.namedCreatures, ns.namedEncounters, ns.namedEncounterNames = {}, {}, {}
+local function namedMilestone(category, stat, achievement, target, place, points, icon, hidden)
+    ns.Stat(stat,target,category)
+    ns.stats[stat].hidden=true
+    local verb=target:match(" encounter$") and "Complete " or "Defeat "
+    series(category,stat,{1},{achievement},verb..target.." in "..place..".",{points},{icon=icon,hidden=hidden})
+end
+
+for _, entry in ipairs({
+    {448,"Hogger's Last Stand","Hogger","Elwynn Forest",10,"INV_Axe_04"},
+    {330,"Royal Bacon","Princess","Elwynn Forest",5,"INV_Misc_Food_14"},
+    {327,"Give Me Back My Necklace","Goldtooth","Elwynn Forest",5,"INV_Misc_Gem_01"},
+    {1388,"Mountain of Trouble","Vagash","Dun Morogh",10,"INV_Misc_Pelt_Bear_Ruin_02"},
+    {1210,"Ogre and Out","Chok'sul","Loch Modan",10,"INV_Mace_03"},
+    {3205,"Hex Appeal","Zalazane","Durotar",5,"Spell_Shadow_Curse"},
+    {3203,"Fizzle Out","Fizzle Darkstorm","Durotar",5,"Spell_Shadow_ShadowBolt"},
+    {3068,"Pretty in Pink","Mazzranache","Mulgore",10,"INV_Feather_01"},
+    {3475,"The White Ghost","Echeyakee","The Barrens",10,"Ability_Hunter_Pet_Cat"},
+    {5828,"Who Needs a Crown?","Humar the Pridelord","The Barrens",25,"Ability_Hunter_Pet_Cat"},
+    {412,"Stitched Shut","Stitches","Duskwood",25,"INV_Misc_Bone_01"},
+    {522,"Rest in Pieces","Mor'Ladim","Duskwood",10,"INV_Sword_04"},
+    {334,"The Stonewatch Falls","Gath'Ilzogg","Redridge Mountains",10,"INV_Sword_04"},
+    {345,"Pork Chop","Bellygrub","Redridge Mountains",5,"INV_Misc_Food_14"},
+    {731,"The Tiger King","King Bangalash","Stranglethorn Vale",25,"Ability_Hunter_Pet_Cat"},
+    {1559,"Going Bananas","King Mukla","Stranglethorn Vale",25,"INV_Misc_Food_23"},
+    {6584,"Extinction Event","King Mosh","Un'Goro Crater",25,"Ability_Hunter_Pet_Devilsaur"},
+    {7846,"Dragon on the Loose","Teremus the Devourer","the Blasted Lands",50,"INV_Misc_Head_Dragon_01"},
+}) do
+    local id,achievement,target,place,points,icon=unpack(entry)
+    local stat="hunt"..id
+    namedMilestone("combat",stat,achievement,target,place,points,icon)
+    ns.namedCreatures[id]=stat
+end
+
+function ns.EncounterName(name)
+    return name:lower():gsub("^the ",""):gsub(" encounter$","")
+end
+local function encounter(id, achievement, target, place, points, icon, kind, hidden)
+    local stat="encounter"..id
+    namedMilestone("dungeons",stat,achievement,target,place,points,icon,hidden)
+    local data={stat=stat,kind=kind}
+    ns.namedEncounters[id]=data
+    ns.namedEncounterNames[ns.EncounterName(target)]=data
+end
+
+-- A tour of iconic classic dungeons and Forever's new dungeons.
+for _, entry in ipairs({
+    {3496,"The Last Dirge","Durgen Dirgehammer","the Hall of Thanes"},
+    {2733,"Spitfire","Taragaman the Hungerer","Ragefire Chasm"},
+    {2735,"Bazzalan's Demise","Bazzalan","Ragefire Chasm"},
+    {3354,"Ruins Reclaimed","Rath'mael","the Ruins of Lordaeron"},
+    {587,"Shell Shocked","Kresh","Wailing Caverns"},
+    {592,"A Nightmare Ends","Mutanus the Devourer","Wailing Caverns"},
+    {2745,"No More Smite","Mr. Smite","the Deadmines"},
+    {2746,"What's Cooking?","Cookie","the Deadmines"},
+    {2747,"Defias Dethroned","Edwin VanCleef","the Deadmines"},
+    {2755,"Keep Your Distance","Archmage Arugal","Shadowfang Keep"},
+    {2760,"Prison Breaker","Bazil Thredd","the Stockade"},
+    {2911,"Darkwater Rising","Twilight Lord Kelris","Blackfathom Deeps"},
+    {2910,"Deep Sea Menace","Aku'mai","Blackfathom Deeps"},
+    {3482,"Digging Up Trouble","the Relic Guardian","Excavation Site: Wetlands"},
+    {3303,"A Shadow of His Former Self","the Shade of the Archmage","the City of Dalaran"},
+    {2778,"Cutting Through the Thorns","Charlga Razorflank","Razorfen Kraul"},
+    {2772,"Out of Order","Mekgineer Thermaplugg","Gnomeregan"},
+    {447,"Spell Interrupted","Arcanist Doan","Scarlet Monastery"},
+    {448,"Whirlwind Worries","Herod","Scarlet Monastery"},
+    {450,"No Second Chances","High Inquisitor Whitemane","Scarlet Monastery"},
+    {3479,"Serpent in the Sea","Min'loth the Serpent","the Drowned City"},
+    {2785,"Cold Case Closed","Amnennar the Coldbringer","Razorfen Downs"},
+    {3451,"New Management","Overseer Mugg","Krol'dok Stronghold"},
+    {554,"Ancient History","Archaedas","Uldaman"},
+    {594,"Ring the Gong","Gahz'rilla","Zul'Farrak"},
+    {600,"Sand in Your Boots","Chief Ukorz Sandscalp","Zul'Farrak"},
+    {429,"Beauty Is Only Skin Deep","Princess Theradras","Maraudon"},
+    {3409,"No More Bars","Blazeroar","Alcaz Prison"},
+    {3583,"An Offering Rejected","the Avatar of Hakkar","Sunken Temple"},
+    {3584,"The Green Dream Ends","the Shade of Eranikus","Sunken Temple"},
+    {230,"Still Standing","the Ring of Law encounter","Blackrock Depths"},
+    {2790,"The Emperor Falls","Emperor Dagran Thaurissan","Blackrock Depths"},
+    {2792,"Catch That Imp!","Pusillin","Dire Maul"},
+    {368,"The Ogre King","King Gordok","Dire Maul"},
+    {361,"A Prince Among Ruins","Prince Tortheldrin","Dire Maul"},
+    {3063,"Blackhand's End","Warchief Rend Blackhand","Blackrock Spire"},
+    {3068,"The Beast Within","the Beast","Blackrock Spire"},
+    {3069,"General Disarray","General Drakkisath","Blackrock Spire"},
+    {3070,"The Last Summoning","Lord Valthalak","Blackrock Spire"},
+    {3334,"Bleakhoof and Beyond","Varrox Bleakhoof","Blackmaw Hold"},
+    {3336,"Spirit Released","the Unbound Spirit","Blackmaw Hold"},
+    {3504,"Ape Supremacy","King Op","the Shaper's Terrace"},
+    {3502,"The Shaper's Last Word","Nanaya","the Shaper's Terrace"},
+    {478,"Behind the Scarlet Mask","Balnazzar","Stratholme"},
+    {484,"The Baron's Final Ride","Baron Rivendare","Stratholme"},
+    {2804,"Illusion Shattered","Jandice Barov","Scholomance"},
+    {2801,"School's Out","Darkmaster Gandling","Scholomance"},
+}) do
+    encounter(entry[1],entry[2],entry[3],entry[4],10,"INV_Misc_Key_14","party")
+end
+
+encounter(1084,"Onyxia's Last Breath","Onyxia","Onyxia's Lair",50,"INV_Misc_Head_Dragon_01","raid")
+for _, entry in ipairs({
+    {3337,"Summit Showdown","Bandalar, Summit Guardian","Hyjal Summit",25},
+    {3338,"From the Gloom","Old Gloomlurker","Hyjal Summit",25},
+    {3339,"A Battle Out of Time","the Time-Lost Battalion","Hyjal Summit",25},
+    {3340,"Storm's End","Sylvestris and Stormwraith","Hyjal Summit",25},
+    {3341,"Light After the Eclipse","the Priestess of the Eclipse","Hyjal Summit",25},
+    {3342,"Ala'ro Awakened","the Restoration of Ala'ro encounter","Hyjal Summit",25},
+    {3343,"The Hunter Hunted","Tracker Stillwind","Hyjal Summit",25},
+    {3344,"Rot No More","the Ancient of Decay","Hyjal Summit",25},
+    {3345,"Abyssal Reckoning","Gharalis the Abyssal","Hyjal Summit",25},
+    {3346,"Haunting Silence","Kathris the Haunted","Hyjal Summit",25},
+    {3347,"Thorns of the Crown","the Council of Thorns","Hyjal Summit",25},
+    {3348,"Dreambreaker","Nythus the Dreambound","Hyjal Summit",25},
+    {3349,"A Kingdom Reclaimed","the Wild King","Hyjal Summit",50},
+    {3491,"A Cold Welcome","Chillhowl","the Barrow Deeps",25},
+    {3483,"The Well Runs Dry","the Well of Sorrow","the Barrow Deeps",25},
+    {3484,"Crystal Clear","Amethrax","the Barrow Deeps",25},
+    {3489,"Web of Defeat","Khalith the Dreadspinner","the Barrow Deeps",25},
+    {3486,"Tangled Up","Elder Tangleclaw","the Barrow Deeps",25},
+    {3485,"Twice the Torment","the Torment of the Sayaad encounter","the Barrow Deeps",25},
+    {3487,"A Broken Song","Del'lynar Songwood","the Barrow Deeps",25},
+    {3490,"Breaking the Darkhallow","Sonya Darkhallow","the Barrow Deeps",50},
+    {3488,"Beyond the Raven's Door","Umbrinoth","the Barrow Deeps",50,true},
+}) do
+    encounter(entry[1],entry[2],entry[3],entry[4],entry[5],"INV_Misc_Trophy_01","raid",entry[6])
+end
 
 -- Statistical standings use a compact, stable field order for transport.
 ns.rankedStats={"kills","hk","wealth","fish","herbs","mining","skinning","locations","quests","dungeonboss","crafts","deaths","rareloot","epicloot","athsales"}

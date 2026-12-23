@@ -2,7 +2,7 @@ local addon, ns = ...
 local frame=CreateFrame("Frame")
 local epoch, seasonLength=1796083200,90*86400 -- December 1, 2026 UTC; globally fixed 90-day seasons.
 local defaults={ notifications=true, sound=true, animations=true, minPoints=5, duration=4,
-    scale=1, tracker=true, trackerCombat=false, share=false, autoSync=false, shareGuild=true,
+    scale=1, tracker=true, trackerCombat=false, share=true, autoSync=true, shareGuild=true,
     shareDetails=true, tooltips=false, channel=false, syncMinutes=5, accountView=false, minimap=true,
     trackerScale=1, trackerOpacity=.95, trackerLocked=false, soundChoice=1 }
 
@@ -31,12 +31,17 @@ end
 function ns.RawTarget(def) return ns.stats[def.stat].format=="gold" and def.target*10000 or def.target end
 function ns.Value(def) return ns.db.stats[def.stat] or 0 end
 function ns.Print(message) print("|cffffca6bSimpleAchievements|r "..message) end
+function ns.RealmKey(id)
+    local realm=type(id)=="string" and id:match("^Player%-(%d+)%-")
+    return realm and ("Realm-"..realm) or nil
+end
 function ns.Identity()
     local id=ns.Safe(UnitGUID,"player")
     if type(id)~="string" or not id:match("^Player%-[%w%-]+$") then return end
     local name=ns.Safe(GetUnitName,"player",true) or ns.Safe(UnitName,"player")
     local ok,_,class=pcall(UnitClass,"player")
-    local realm=ns.Safe(GetNormalizedRealmName) or ns.Safe(GetRealmName) or ""
+    local realm=ns.RealmKey(id)
+    if not realm then return end
     local guild=ns.Safe(GetGuildInfo,"player") or ""
     local faction=ns.Safe(UnitFactionGroup,"player") or ""
     if type(name)~="string" or name=="" then return end
@@ -78,7 +83,7 @@ local function evaluateSeason(season,stat)
         if goal.stat==stat and not season.goals[goal.id] and (season.stats[stat] or 0)>=goal.target then
             season.goals[goal.id]=ns.Now(); season.points=season.points+goal.points; season.completed=season.completed+1
             season.categories[goal.category]=(season.categories[goal.category] or 0)+goal.points
-            if ns.Notify then ns.Notify({id=goal.id,name=goal.name,description="Seasonal objective completed!",icon=ns.categoryByID[goal.category][3],points=goal.points}) end
+            if ns.Notify then ns.Notify({id=goal.id,name=goal.name,description="Seasonal objective completed!",icon=goal.icon,points=goal.points}) end
         end
     end
 end
@@ -184,6 +189,7 @@ function ns.Summary(seasonID)
     if not identity then return end
     local profile={}
     for key,value in pairs(identity) do profile[key]=value end
+    profile.realm=ns.RealmKey(profile.id) or profile.realm
     profile.guild=ns.db.settings.shareGuild and profile.guild or ""
     profile.revision=ns.db.revision or 0; profile.at=ns.db.updated or ns.Now(); profile.catalog=ns.catalogVersion
     profile.categories={}; profile.stats={}; profile.points=0; profile.completed=0; profile.standard=0
@@ -270,6 +276,7 @@ local function initialize()
     SimpleAchievementsDB=SimpleAchievementsDB or {}
     ns.db=SimpleAchievementsDB
     local db=ns.db
+    local newSettings=db.settings==nil
     db.schema=db.schema or 1; db.created=db.created or ns.Now(); db.updated=db.updated or db.created
     db.stats=db.stats or {}; db.earned=db.earned or {}; db.sets=db.sets or {}; db.activity=db.activity or {}
     db.tracked=db.tracked or {}; db.seasons=db.seasons or {}; db.peers=db.peers or {}; db.ignored=db.ignored or {}
@@ -289,6 +296,7 @@ local function initialize()
     if ns.InitTracking then ns.InitTracking() end
     ns.RefreshAccount()
     ns.Print("Type /sa to open your achievement journal.")
+    if newSettings then ns.Print("Shared rankings and automatic discovery are enabled. You can change sharing in Settings.") end
 end
 
 frame:RegisterEvent("ADDON_LOADED")

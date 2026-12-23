@@ -1,14 +1,22 @@
 local _,ns=...
-local PREFIX,PROTOCOL,CHANNEL="SimpleAchieve1",1,"SimpleAchievements"
+local PREFIX,PROTOCOL="SimpleAchieve1",1
 local MAX_AGE=30*86400
 local MAX_PEERS=1000
 local frame=CreateFrame("Frame")
 local queue,partial={},{}
-local addPacket,requestThrottle
-requestThrottle={}
+local addPacket,enqueue
+local requestThrottle,exchangeThrottle={},{}
+local discoveryReplies={}
 local lastSend,nextSync=-math.huge,0
+local pendingPeer,peerIndex=nil,0
+local nextDiscovery,discoveryPaused=0,0
+local whoSearch,whoCandidates,lastWho=nil,{},-math.huge
+local DISCOVERY_INTERVAL,WHO_DISCOVERY_INTERVAL,DISCOVERY_COOLDOWN=30,6,3600
+local REALM_RESTRICTION="Outgoing addon messages disabled by realm"
+local CHAT_LOCKDOWN="Game messaging temporarily locked"
+local DIRECT_READY="Direct peer sync ready"
 local registered=false
-ns.network={sent=0,received=0,rejected=0,last=0,status="Disabled"}
+ns.network={sent=0,received=0,rejected=0,incompatible=0,last=0,status="Disabled",discoverySent=0}
 local digits="0123456789abcdefghijklmnopqrstuvwxyz"
 
 local function code(n)
@@ -38,8 +46,12 @@ end
 local function validID(id) return type(id)=="string" and #id<=40 and id:match("^Player%-[%w%-]+$")~=nil end
 local function key(id,season) return id..":"..tostring(season or 0) end
 local function samePlayer(sender,name)
-    return type(sender)=="string" and type(name)=="string"
-        and sender:lower():gsub("%-[^-]+$","")==name:lower():gsub("%-[^-]+$","")
+    if type(sender)~="string" or type(name)~="string" then return false end
+    local function normalize(value) return value:lower():gsub("[%s%-]","") end
+    return normalize(sender)==normalize(name) or normalize(sender:gsub("%-[^-]+$",""))==normalize(name)
+end
+local function discoveryKey(name)
+    return name:lower():gsub("[%s%-_]","")
 end
 local function profilePayload(profile)
     local categories={}
@@ -124,9 +136,18 @@ local function reject() ns.network.rejected=ns.network.rejected+1 end
 local function receive(prefix,payload,road,sender)
     if not ns.db.settings.share or not ns.Readable(prefix) or prefix~=PREFIX or not ns.Readable(payload)
         or not ns.Readable(sender) or not ns.Readable(road) or type(payload)~="string" or type(sender)~="string" or #payload>250 then return end
+    -- Ignore obsolete diagnostic packets from earlier builds.
+    if payload:sub(1,2)=="P|" then return end
     local f=split(payload,"|")
-    if f[2]~=tostring(PROTOCOL) or decode(f[3])~=ns.catalogVersion or not validID(f[4]) then reject(); return end
+    if f[2]~=tostring(PROTOCOL) or not validID(f[4]) then reject(); return end
+    if decode(f[3])~=ns.catalogVersion then
+        ns.network.incompatible=ns.network.incompatible+1; reject()
+        if ns.network.incompatible==1 and ns.Refresh then ns.Refresh() end
+        return
+    end
     local my=ns.Identity(); if not my or f[4]==my.id or ns.db.ignored[f[4]] then return end
+    local realm=ns.RealmKey(f[4])
+    if not realm or realm~=ns.RealmKey(my.id) then return end
     local revision,at,season=decode(f[5]),decode(f[6]),decode(f[7])
     if not revision or revision<0 or not at or at>ns.Now()+300 or at<ns.Now()-MAX_AGE or not season or season<0 or season>ns.SeasonID() then reject(); return end
     local k=key(f[4],season); local old=ns.db.peers[k]
@@ -134,7 +155,7 @@ local function receive(prefix,payload,road,sender)
         local level,completed,standard=decode(f[13]),decode(f[14]),decode(f[15])
         if not level or level<1 or level>100 or not completed or completed<0 or completed>#ns.definitions+(season>0 and #ns.seasonGoals or 0)
             or not standard or standard<0 or standard>ns.standardCount or standard>completed
-            or f[8]=="" or f[8]~=clean(f[8],42) or f[9]=="" or f[9]~=clean(f[9],30)
+            or f[8]=="" or f[8]~=clean(f[8],42) or f[9]~=clean(f[9],30)
             or f[10]~=clean(f[10],12) or f[11]~=clean(f[11],10) or f[12]~=clean(f[12],32) then reject(); return end
         local values=split(f[16],","); if #values~=#ns.categories then reject(); return end
         local categories,points={},0
@@ -143,15 +164,27 @@ local function receive(prefix,payload,road,sender)
             categories[cat[1]]=value; points=points+value
         end
         local p={id=f[4],revision=revision,at=at,season=season>0 and season or nil,catalog=ns.catalogVersion,
-            name=f[8],realm=f[9],class=f[10],faction=f[11],guild=f[12],level=level,completed=completed,standard=standard,
+            name=f[8],realm=realm,class=f[10],faction=f[11],guild=f[12],level=level,completed=completed,standard=standard,
             points=points,categories=categories,latest=f[17],latestAt=decode(f[18]),direct=samePlayer(sender,f[8]),sender=sender,stats={}}
         if points<completed*5 or points>completed*100 then reject(); return end
-        if my.realm~="" and p.realm~=my.realm then return end
+        if p.direct and road=="WHISPER" then
+            p.whisperAt=ns.Now(); p.whisperSender=sender
+            if pendingPeer and (samePlayer(sender,pendingPeer.target) or samePlayer(pendingPeer.target,sender)) then
+                pendingPeer=nil
+                ns.Print("Leaderboard reply received from "..p.name..".")
+            end
+        end
         if not compare(p,old) then
-            if old and old.revision==revision and old.at==at and p.direct then old.direct=true end
+            if old and old.revision==revision and old.at==at and p.direct then
+                old.direct=true
+                if p.whisperAt then old.whisperAt=p.whisperAt; old.whisperSender=p.whisperSender end
+                ns.network.received=ns.network.received+1; ns.network.last=ns.Now(); ns.network.status="Records received"
+                if ns.Refresh then ns.Refresh() end
+            end
             return
         end
         if old and old.points>p.points and season==0 then reject(); return end
+        if old and not p.whisperAt then p.whisperAt=old.whisperAt; p.whisperSender=old.whisperSender end
         trimCache()
         attachStats(p,partial[k]); partial[k]=nil
         ns.db.peers[k]=p; noteFirst(p)
@@ -164,6 +197,30 @@ local function receive(prefix,payload,road,sender)
         end
         local part={revision=revision,at=at,stats=stats,received=GetTime()}
         if old and attachStats(old,part) then else trimCache(); partial[k]=part end
+    elseif f[1]=="H" and #f==8 then
+        -- A discovery message carries identity and catalog only. Participants
+        -- who enable sharing can reply, establishing a two-way connection.
+        if season~=0 or road~="WHISPER" or f[8]=="" or f[8]~=clean(f[8],42)
+            or not samePlayer(sender,f[8]) or math.abs(ns.Now()-at)>300 or #queue>10 then return end
+        local now=GetTime()
+        for id,value in pairs(discoveryReplies) do if now-value>DISCOVERY_COOLDOWN then discoveryReplies[id]=nil end end
+        if discoveryReplies[f[4]] then return end
+        discoveryReplies[f[4]]=now
+        local profile=localProfile()
+        if not profile then return end
+        enqueue(profile,"WHISPER",sender)
+        enqueue(localProfile(ns.SeasonID()),"WHISPER",sender)
+        addPacket(table.concat({"R",tostring(PROTOCOL),code(profile.catalog),profile.id,code(profile.revision),code(ns.Now()),"0"},"|"),"WHISPER",sender)
+    elseif f[1]=="R" and #f==7 then
+        -- Direct exchange requests come from a named peer or an established
+        -- participant's opt-in periodic sync.
+        if season~=0 or road~="WHISPER" or not old or not samePlayer(sender,old.name) then return end
+        local now=GetTime()
+        for id,value in pairs(exchangeThrottle) do if now-value>60 then exchangeThrottle[id]=nil end end
+        if exchangeThrottle[f[4]] then return end
+        exchangeThrottle[f[4]]=now
+        enqueue(localProfile(),"WHISPER",sender)
+        enqueue(localProfile(ns.SeasonID()),"WHISPER",sender)
     elseif f[1]=="Q" and #f==8 then
         if f[8]~=my.id or season~=0 or road~="WHISPER" or not ns.db.settings.shareDetails then return end
         local now=GetTime()
@@ -187,59 +244,242 @@ local function receive(prefix,payload,road,sender)
     if ns.Refresh then ns.Refresh() end
 end
 
-local function channelID()
-    local id=ns.Safe(GetChannelName,CHANNEL)
-    if type(id)=="number" and id>0 then return id end
-end
-function ns.JoinRankChannel()
-    if not ns.db.settings.share then ns.Print("Enable leaderboard sharing first."); return end
-    if channelID() then ns.db.settings.channel=true; ns.Print("Ranking channel is joined."); return end
-    if type(JoinTemporaryChannel)~="function" then ns.Print("Join the SimpleAchievements channel manually with /join SimpleAchievements."); return end
-    local ok=pcall(JoinTemporaryChannel,CHANNEL)
-    if ok then
-        ns.db.settings.channel=true; ns.Print("Requested the SimpleAchievements ranking channel.")
-        if C_Timer then C_Timer.After(3,function()
-            if ns.db.settings.channel and not channelID() then ns.Print("The channel has not joined yet. You can manually use /join SimpleAchievements or sync through your guild or group.") end
-        end) end
-    end
-end
-function ns.LeaveRankChannel()
-    ns.db.settings.channel=false
-    if channelID() and LeaveChannelByName then pcall(LeaveChannelByName,CHANNEL) end
-end
-
 local function route(target)
     if target and target~="" then return "WHISPER",target end
-    if ns.db.settings.channel and channelID() then return "CHANNEL",channelID() end
-    if ns.Safe(IsInGuild) then return "GUILD" end
     if ns.Safe(IsInRaid) then return "RAID" end
     if ns.Safe(IsInGroup) then return "PARTY" end
+    if ns.Safe(IsInGuild) then return "GUILD" end
 end
 addPacket=function(payload,road,target)
     if not payload or #queue>=16 then return end
     for _,entry in ipairs(queue) do if entry.payload==payload and entry.road==road and entry.target==target then return end end
-    queue[#queue+1]={payload=payload,road=road,target=target}
+    local entry={payload=payload,road=road,target=target}
+    queue[#queue+1]=entry
+    return entry
 end
 function ns.RequestProfile(profile)
     if not ns.db.settings.share or not registered or not profile or not validID(profile.id) then return end
     local me=localProfile()
     if not me or profile.id==me.id then return end
     local payload=table.concat({"Q",tostring(PROTOCOL),code(me.catalog),me.id,code(me.revision),code(ns.Now()),"0",profile.id},"|")
-    addPacket(payload,"WHISPER",profile.name); ns.Print("Requested achievement details from "..profile.name..".")
+    addPacket(payload,"WHISPER",profile.direct and profile.sender or profile.name); ns.Print("Requested achievement details from "..profile.name..".")
 end
-local function enqueue(profile,road,target)
+enqueue=function(profile,road,target)
     if not profile then return end
     addPacket(profilePayload(profile),road,target)
     if ns.db.settings.shareDetails and next(profile.stats) then addPacket(statsPayload(profile),road,target) end
 end
 
+local function restrictionReason()
+    if ns.Safe(C_ChatInfo and C_ChatInfo.InChatMessagingLockdown)==true then
+        return CHAT_LOCKDOWN
+    end
+    if ns.Safe(C_ChatInfo and C_ChatInfo.AreOutgoingAddonChatMessagesRestricted)==true then
+        return REALM_RESTRICTION
+    end
+end
+
+local function restrictionStatus(reason)
+    return reason==REALM_RESTRICTION and DIRECT_READY or reason
+end
+
+local function zoneName()
+    local zone=ns.Safe(GetRealZoneText)
+    if type(zone)~="string" or zone=="" then zone=ns.Safe(GetZoneText) end
+    if type(zone)=="string" and zone~="" then return zone:gsub('[|"\r\n]',"") end
+end
+
+local function finishWho()
+    whoSearch=nil
+    if C_FriendList and C_FriendList.SetWhoToUi then pcall(C_FriendList.SetWhoToUi,false) end
+end
+
+-- WoW requires a hardware event for SendWho. This function is called only
+-- from the journal's Find players button, never by automatic discovery.
+function ns.FindNearbyPlayers()
+    if not ns.db.settings.share then ns.Print("Enable shared rankings first."); return end
+    if not registered or not C_FriendList or not C_FriendList.SendWho or not C_FriendList.GetWhoInfo then
+        ns.Print("Player search is unavailable."); return
+    end
+    if (InCombatLockdown and InCombatLockdown()) or restrictionReason()==CHAT_LOCKDOWN or ns.Safe(IsInInstance)==true then
+        ns.Print("Find players in the open world, outside combat and chat lockdown."); return
+    end
+    local now=GetTime()
+    if whoSearch or now-lastWho<60 then ns.Print("Wait a moment before starting another player search."); return end
+    local zone=zoneName()
+    if not zone or zone=="" then ns.Print("Your current zone is unavailable."); return end
+    local tag=ns.Readable(WHO_TAG_ZONE) and type(WHO_TAG_ZONE)=="string" and WHO_TAG_ZONE or "z-"
+    if tag=="" then tag="z-" end
+    whoSearch={zone=zone,deadline=now+12}
+    lastWho=now
+    whoCandidates={}
+    if C_FriendList.SetWhoToUi then pcall(C_FriendList.SetWhoToUi,true) end
+    local origin=Enum and Enum.SocialWhoOrigin and Enum.SocialWhoOrigin.Social or 1
+    local ok=pcall(C_FriendList.SendWho,tag..'"'..zone..'"',origin)
+    if not ok then
+        finishWho(); ns.Print("The game declined the player search."); return
+    end
+    ns.network.status="Searching current zone"
+    ns.Print("Searching for online players in "..zone..".")
+end
+
+local function receiveWho()
+    if not whoSearch then return end
+    local search=whoSearch; finishWho()
+    if not ns.db.settings.share or zoneName()~=search.zone then return end
+    local count=ns.Number(ns.Safe(C_FriendList.GetNumWhoResults)) or 0
+    local now=GetTime()
+    local me=ns.Identity()
+    if not me then return end
+    for i=1,math.min(49,count) do
+        local info=ns.Safe(C_FriendList.GetWhoInfo,i)
+        if type(info)=="table" and ns.Readable(info.fullName) and type(info.fullName)=="string"
+            and not samePlayer(info.fullName,me.name) and not samePlayer(me.name,info.fullName)
+            and ns.Readable(info.area) and info.area==search.zone then
+            whoCandidates[#whoCandidates+1]={name=info.fullName,expires=now+600}
+        end
+    end
+    nextDiscovery=now
+    ns.network.status=#whoCandidates.." zone candidates"
+    ns.Print("Found "..#whoCandidates.." readable zone candidates. Checking gradually for other SimpleAchievement users.")
+    if ns.Refresh then ns.Refresh() end
+end
+
+local function discoverCandidate(automatic)
+    local me=ns.Identity()
+    if not me then return end
+    local now=ns.Now()
+    ns.db.discoveryAttempts=ns.db.discoveryAttempts or {}
+    local attempted=ns.db.discoveryAttempts
+    for name,at in pairs(attempted) do
+        if type(at)~="number" or now-at>=DISCOVERY_COOLDOWN then attempted[name]=nil end
+    end
+    local known={}
+    for _,p in pairs(ns.db.peers) do
+        if p.whisperAt and p.whisperAt>=now-MAX_AGE or ns.db.ignored[p.id] then
+            if type(p.name)=="string" then known[discoveryKey(p.name)]=true end
+            if type(p.whisperSender)=="string" then known[discoveryKey(p.whisperSender)]=true end
+            known[p.id]=true
+        end
+    end
+    local function eligible(name,id)
+        if not ns.Readable(name) or type(name)~="string" or name=="" or name~=clean(name,60) then return end
+        if samePlayer(name,me.name) or samePlayer(me.name,name) then return end
+        if not ns.Readable(id) then return end
+        if type(id)=="string" and id~="" and (id==me.id or known[id] or ns.db.ignored[id] or ns.RealmKey(id)~=me.realm) then return end
+        local k=discoveryKey(name)
+        if k=="" or known[k] or attempted[k] then return end
+        if ns.Safe(C_FriendList and C_FriendList.IsIgnored,name)==true then return end
+        return name,k
+    end
+    -- An explicitly requested Who search can discover strangers beyond the
+    -- player's existing social lists. The paced search results expire after
+    -- ten minutes, allowing time to check a full Who result list.
+    while #whoCandidates>0 do
+        local candidate=table.remove(whoCandidates,1)
+        if candidate.expires>=GetTime() then
+            local name,k=eligible(candidate.name)
+            if name then return name,k,true end
+        end
+    end
+    if not automatic then return end
+    local function unitCandidate(unit)
+        local id=ns.Safe(UnitGUID,unit)
+        if not validID(id) or ns.Safe(UnitIsConnected,unit)==false then return end
+        local faction=ns.Safe(UnitFactionGroup,unit)
+        if type(faction)=="string" and faction~="" and faction~=me.faction then return end
+        return eligible(ns.Safe(GetUnitName,unit,true) or ns.Safe(UnitName,unit),id)
+    end
+    local raid=ns.Safe(IsInRaid)
+    local count=raid and ns.Number(ns.Safe(GetNumGroupMembers)) or ns.Number(ns.Safe(GetNumSubgroupMembers))
+    if not count then count=math.max(0,(ns.Number(ns.Safe(GetNumGroupMembers)) or 0)-1) end
+    for i=1,math.min(40,count) do
+        local name,k=unitCandidate((raid and "raid" or "party")..i)
+        if name then return name,k end
+    end
+    for _,unit in ipairs({"target","mouseover"}) do
+        local name,k=unitCandidate(unit); if name then return name,k end
+    end
+    for i=1,40 do
+        local name,k=unitCandidate("nameplate"..i); if name then return name,k end
+    end
+    local friends=ns.Number(ns.Safe(C_FriendList and C_FriendList.GetNumFriends)) or 0
+    for i=1,math.min(1000,friends) do
+        local info=ns.Safe(C_FriendList.GetFriendInfoByIndex,i)
+        if type(info)=="table" and ns.Readable(info.connected) and info.connected==true then
+            local name,k=eligible(info.name,info.guid); if name then return name,k end
+        end
+    end
+    if ns.Safe(IsInGuild) and GetGuildRosterInfo then
+        local members=ns.Number(ns.Safe(GetNumGuildMembers)) or 0
+        for i=1,math.min(1000,members) do
+            local ok,name,_,_,_,_,_,_,_,online,_,_,_,_,_,_,_,id=pcall(GetGuildRosterInfo,i)
+            if ok and ns.Readable(online) and online==true then
+                local candidate,k=eligible(name,id); if candidate then return candidate,k end
+            end
+        end
+    end
+end
+
+local function discover(automatic)
+    local target,k,manual=discoverCandidate(automatic)
+    if not target then return end
+    local me=localProfile()
+    if not me then return end
+    local entry=addPacket(table.concat({"H",tostring(PROTOCOL),code(me.catalog),me.id,code(me.revision),code(ns.Now()),"0",clean(me.name,42)},"|"),"WHISPER",target)
+    if entry then
+        entry.discoveryAutomatic=not manual
+        ns.db.discoveryAttempts[k]=ns.Now()
+        return manual
+    end
+end
+
+local function knownWhisperPeer()
+    local ids,now={},ns.Now()
+    for id,p in pairs(ns.db.peers) do
+        if not p.season and p.whisperAt and p.whisperAt>=now-MAX_AGE and not ns.db.ignored[p.id] then ids[#ids+1]=id end
+    end
+    if #ids==0 then return end
+    table.sort(ids); peerIndex=peerIndex%#ids+1
+    local profile=ns.db.peers[ids[peerIndex]]
+    return profile.whisperSender or profile.name
+end
+
 function ns.Sync(target,automatic)
     if not ns.db.settings.share then if not automatic then ns.Print("Enable leaderboard sharing in Settings first.") end return end
     if not registered then ns.network.status="Messaging unavailable"; return end
+    if target then target=target:match("^%s*(.-)%s*$"); if target=="" then target=nil end end
+    local restriction=restrictionReason()
+    ns.network.restriction=restriction
+    if restriction==CHAT_LOCKDOWN then
+        ns.network.restriction=restriction; ns.network.status=restriction
+        if not automatic then ns.Print(restriction..". Synchronization is paused until the game permits messaging.") end
+        return
+    end
+    if restriction==REALM_RESTRICTION and not target then
+        target=knownWhisperPeer()
+        if not target then
+            if not automatic then
+                ns.network.status="No direct peers connected yet"
+                ns.Print("Enter an online player's name once they have SimpleAchievement installed and shared rankings enabled.")
+            end
+            return
+        end
+    end
     local road,address=route(target)
-    if not road then ns.network.status="No route available"; if not automatic then ns.Print("Join the ranking channel, a guild or a group, or enter a peer name.") end return end
-    enqueue(localProfile(),road,address)
+    if not road then ns.network.status="No route available"; if not automatic then ns.Print("Join a guild or group, or enter a participating peer's character name.") end return end
+    local me=localProfile()
+    if not me then ns.network.status="Character identity unavailable"; return end
+    if road=="WHISPER" and samePlayer(address,me.name) then
+        if not automatic then ns.Print("Enter another participating character's name to sync.") end
+        return
+    end
+    enqueue(me,road,address)
     enqueue(localProfile(ns.SeasonID()),road,address)
+    if road=="WHISPER" then
+        addPacket(table.concat({"R",tostring(PROTOCOL),code(me.catalog),me.id,code(me.revision),code(ns.Now()),"0"},"|"),road,address)
+        if not automatic then pendingPeer={target=address} end
+    end
     -- Add a single cached remote summary per interval, rotating through known
     -- participants. Never relay received data immediately or respond in bursts.
     local keys={}; for k,p in pairs(ns.db.peers) do if p.at>=ns.Now()-MAX_AGE and not ns.db.ignored[p.id] then keys[#keys+1]=k end end
@@ -247,12 +487,20 @@ function ns.Sync(target,automatic)
     if #keys>0 then ns.relayIndex=(ns.relayIndex or 0)%#keys+1; enqueue(ns.db.peers[keys[ns.relayIndex]],road,address) end
     ns.network.status="Queued via "..road; ns.dirty=false
     if not automatic then ns.Print("Queued enabled leaderboard records via "..road..".") end
+    return true
 end
 
 function ns.SetSharing(enabled)
     ns.db.settings.share=enabled==true
-    if not enabled then queue={}; partial={}; ns.db.settings.autoSync=false; ns.LeaveRankChannel(); ns.network.status="Disabled"
-    else ns.network.status="Ready"; nextSync=GetTime()+15+math.random(0,30) end
+    if not enabled then
+        queue={}; partial={}; pendingPeer=nil; whoCandidates={}; ns.db.settings.autoSync=false; ns.network.status="Disabled"; ns.network.restriction=nil
+        if whoSearch then finishWho() end
+    else
+        ns.network.restriction=restrictionReason()
+        ns.network.status=restrictionStatus(ns.network.restriction) or (registered and "Ready" or "Messaging unavailable")
+        nextSync=GetTime()+15+math.random(0,30)
+        nextDiscovery=GetTime()+10+math.random(0,15)
+    end
 end
 
 function ns.Rank(season,kind,filter,search)
@@ -260,7 +508,7 @@ function ns.Rank(season,kind,filter,search)
     if not localRecord then return {} end
     local rows={localRecord}; local now=ns.Now()
     for _,p in pairs(ns.db.peers) do
-        if p.season==season and p.realm==localRecord.realm and p.at>=now-MAX_AGE and not ns.db.ignored[p.id] and p.id~=localRecord.id then rows[#rows+1]=p end
+        if p.season==season and ns.RealmKey(p.id)==ns.RealmKey(localRecord.id) and p.at>=now-MAX_AGE and not ns.db.ignored[p.id] and p.id~=localRecord.id then rows[#rows+1]=p end
     end
     local results={}
     for _,p in ipairs(rows) do
@@ -348,38 +596,105 @@ function ns.InitNetwork()
         local result=ns.Safe(C_ChatInfo.RegisterAddonMessagePrefix,PREFIX)
         registered=result==0 or result==true or ns.Safe(C_ChatInfo.IsAddonMessagePrefixRegistered,PREFIX)==true
     end
-    ns.network.status=ns.db.settings.share and (registered and "Ready" or "Unavailable") or "Disabled"
+    -- Retire the old custom-channel option. Forever can reject this transport
+    -- even when the client successfully joins the channel.
+    if ns.db.settings.channel then
+        ns.db.settings.channel=false
+        local channel=ns.Safe(GetChannelName,"SimpleAchievements")
+        if type(channel)=="number" and channel>0 and LeaveChannelByName then pcall(LeaveChannelByName,"SimpleAchievements") end
+    end
+    ns.network.restriction=ns.db.settings.share and restrictionReason() or nil
+    ns.network.status=ns.db.settings.share and (not registered and "Unavailable" or restrictionStatus(ns.network.restriction) or "Ready") or "Disabled"
     nextSync=GetTime()+15+math.random(0,30)
+    nextDiscovery=GetTime()+10+math.random(0,15)
     frame:RegisterEvent("CHAT_MSG_ADDON")
-    frame:RegisterEvent("PLAYER_ENTERING_WORLD")
+    frame:RegisterEvent("WHO_LIST_UPDATE")
 end
 
 frame:SetScript("OnEvent",function(_,event,...)
     if not ns.db then return end
-    if event=="CHAT_MSG_ADDON" then receive(...)
-    elseif event=="PLAYER_ENTERING_WORLD" and ns.db.settings.share and ns.db.settings.channel and C_Timer then
-        C_Timer.After(20,function()
-            if ns.db.settings.share and ns.db.settings.channel and not channelID() and not (InCombatLockdown and InCombatLockdown()) then ns.JoinRankChannel() end
-        end)
-    end
+    if event=="CHAT_MSG_ADDON" then receive(...) end
+    if event=="WHO_LIST_UPDATE" then receiveWho() end
 end)
 local elapsed,lastChampions=0,0
+local sendErrors={[1]="Invalid prefix",[2]="Invalid message",[3]="Addon messages throttled",[4]="Invalid chat type",
+    [5]="Not in group",[6]="Peer name required",[7]="Invalid channel",[8]="Channel throttled",[9]="Game send error",
+    [10]="Not in guild",[11]="Game messaging restricted",[12]="Peer offline"}
+
 frame:SetScript("OnUpdate",function(_,delta)
     if not ns.db or not ns.db.settings.share or not registered then return end
     elapsed=elapsed+delta; if elapsed<.2 then return end; elapsed=0
     local now=GetTime()
+    if whoSearch and now>=whoSearch.deadline then
+        finishWho(); ns.network.status="Player search timed out"
+        if ns.Refresh then ns.Refresh() end
+    end
+    if pendingPeer and pendingPeer.deadline and now>=pendingPeer.deadline then
+        ns.network.status="No reply from "..pendingPeer.target
+        ns.Print(ns.network.status..". Check that the peer is online, using the compatible addon, and sharing rankings.")
+        pendingPeer=nil
+        if ns.Refresh then ns.Refresh() end
+    end
     if now-lastChampions>=60 then lastChampions=now; ns.Champions() end
     if InCombatLockdown and InCombatLockdown() then return end
-    if ns.Safe(C_ChatInfo.AreOutgoingAddonChatMessagesRestricted)==true or ns.Safe(C_ChatInfo.InChatMessagingLockdown)==true then
-        ns.network.status="Game messaging restricted"; return
+    local restriction=restrictionReason()
+    if restriction~=ns.network.restriction then
+        ns.network.restriction=restriction; ns.network.status=restrictionStatus(restriction) or "Ready"
+        if ns.Refresh then ns.Refresh() end
+    end
+    if restriction==CHAT_LOCKDOWN then return end
+    if restriction==REALM_RESTRICTION then
+        -- The restricted client has demonstrated that targeted WHISPER can
+        -- deliver. Never use a broadcast transport while that flag is set.
+        for i=#queue,1,-1 do if queue[i].road~="WHISPER" then table.remove(queue,i) end end
     end
     if ns.db.settings.autoSync and now>=nextSync and #queue==0 then
         nextSync=now+math.max(60,(ns.db.settings.syncMinutes or 5)*60)+math.random(0,30)
         ns.Sync(nil,true)
+        if ns.Refresh then ns.Refresh() end
+    end
+    if #queue==0 and now>=nextDiscovery and now>=discoveryPaused and (ns.db.settings.autoSync or #whoCandidates>0) then
+        local inside=ns.Safe(IsInInstance)
+        if inside~=true then
+            local manual=discover(ns.db.settings.autoSync)
+            nextDiscovery=now+(manual and WHO_DISCOVERY_INTERVAL or DISCOVERY_INTERVAL)
+        end
     end
     if #queue==0 or now-lastSend<3 then return end
     local entry=table.remove(queue,1); lastSend=now
+    if entry.discoveryAutomatic and not ns.db.settings.autoSync then return end
     local ok,result=pcall(C_ChatInfo.SendAddonMessage,PREFIX,entry.payload,entry.road,entry.target)
-    if ok and ns.Readable(result) and (result==0 or result==true) then ns.network.sent=ns.network.sent+1; ns.network.status="Sent via "..entry.road
-    else ns.network.status="Send limited or unavailable"; lastSend=now+15 end
+    if ok and ns.Readable(result) and (result==0 or result==true) then
+        ns.network.sent=ns.network.sent+1; ns.network.status="Sent via "..entry.road
+        if entry.payload:sub(1,2)=="H|" then
+            ns.network.discoverySent=ns.network.discoverySent+1; ns.network.status="Discovery check sent"
+        end
+        if pendingPeer and entry.road=="WHISPER" and entry.target==pendingPeer.target and entry.payload:sub(1,2)=="R|" then
+            pendingPeer.deadline=now+30
+            ns.network.status="Awaiting peer reply"
+        end
+    else
+        local code=ok and ns.Number(result)
+        ns.network.status=(code and sendErrors[code] or "Send unavailable").." ("..entry.road..")"
+        if code==3 or code==8 then
+            entry.retries=(entry.retries or 0)+1
+            if entry.retries<=2 then table.insert(queue,1,entry) end
+        else
+            for i=#queue,1,-1 do if queue[i].road==entry.road and queue[i].target==entry.target then table.remove(queue,i) end end
+            if pendingPeer and entry.road=="WHISPER" and entry.target==pendingPeer.target then
+                pendingPeer=nil; ns.Print("Peer sync: "..ns.network.status..".")
+            end
+            if entry.road=="WHISPER" and (code==4 or code==7 or code==11) then
+                if entry.payload:sub(1,2)=="H|" then
+                    discoveryPaused=now+600
+                    ns.network.status="Discovery paused by game"
+                end
+                for _,p in pairs(ns.db.peers) do
+                    if p.whisperSender==entry.target or p.name==entry.target then p.whisperAt=nil; p.whisperSender=nil end
+                end
+            end
+        end
+        lastSend=now+15
+    end
+    if ns.Refresh then ns.Refresh() end
 end)

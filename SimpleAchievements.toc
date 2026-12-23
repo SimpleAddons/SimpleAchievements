@@ -2,11 +2,12 @@
 ## Title: SimpleAchievements
 ## Notes: Persistent achievement journal, progression, seasons and opt-in community rankings for Forever.
 ## Author: SimpleAddons
-## Version: 0.2.2
+## Version: 0.4.11
 ## SavedVariables: SimpleAchievementsAccountDB
 ## SavedVariablesPerCharacter: SimpleAchievementsDB
 ## IconTexture: Interface\Icons\INV_Misc_Book_09
 Registry.lua
+Artwork.lua
 Core.lua
 Tracking.lua
 Network.lua

@@ -39,9 +39,26 @@ local function rememberUnit(unit)
     end
 end
 
+local function nearbyGroupKiller(attacker)
+    if not safe(IsInGroup) then return false end
+    local raid=safe(IsInRaid)
+    local count=raid and num(safe(GetNumGroupMembers)) or num(safe(GetNumSubgroupMembers))
+    if not count then count=math.max(0,(num(safe(GetNumGroupMembers)) or 0)-1) end
+    for i=1,count do
+        local member=(raid and "raid" or "party")..i
+        local pet=(raid and "raidpet" or "partypet")..i
+        if (attacker==playerGUID(member) or attacker==playerGUID(pet)) and safe(UnitInRange,member)==true then return true end
+    end
+    return false
+end
+
 local function kill(attacker,victim)
     if not read(attacker) or not read(victim) or type(attacker)~="string" or type(victim)~="string" then return end
-    if attacker~=playerGUID("player") and attacker~=playerGUID("pet") then return end
+    local personal=attacker==playerGUID("player") or attacker==playerGUID("pet")
+    local creatureID=tonumber(victim:match("^Creature%-%d+%-%d+%-%d+%-%d+%-(%d+)%-"))
+    local named=creatureID and ns.namedCreatures[creatureID]
+    if named and context()=="none" and (personal or nearbyGroupKiller(attacker)) then ns.Peak(named,1) end
+    if not personal then return end
     if victim:match("^Player%-") and context()=="none" and victim~=playerGUID("player") then
         ns.Increment("pvpkills",1); currentPvPStreak=currentPvPStreak+1; ns.Peak("pvpstreak",currentPvPStreak)
         if GetPlayerInfoByGUID then
@@ -148,10 +165,17 @@ local function snapshotJournal(historical,part)
     end
 end
 
-local function boss(id)
+local function namedEncounter(kind,id,name,historical)
+    local data=ns.namedEncounters[id]
+    if not data and read(name) and type(name)=="string" then data=ns.namedEncounterNames[ns.EncounterName(name)] end
+    if data and data.kind==kind then ns.Peak(data.stat,1,historical) end
+end
+
+local function boss(id,name)
     if not num(id) or id<=0 then return end
     local kind=context()
     if kind~="party" and kind~="raid" then return end
+    namedEncounter(kind,id,name,false)
     if seenBoss[id] and GetTime()-seenBoss[id]<15 then return end
     seenBoss[id]=GetTime()
     ns.Increment(kind=="raid" and "raidboss" or "dungeonboss",1)
@@ -339,6 +363,14 @@ local function death()
 end
 
 function ns.InitTracking()
+    -- Previously recorded encounter IDs are already confirmed victories.
+    -- Import them as lifetime milestones without adding seasonal points.
+    for key in pairs(ns.db.sets.bosses or {}) do
+        if type(key)=="string" then
+            local kind,id=key:match("^(%a+):(%d+)$")
+            if id then namedEncounter(kind,tonumber(id),nil,true) end
+        end
+    end
     for id,stat in pairs(gatheredSpells) do local name=spellName(id); if name then gatherNames[name]=stat end end
     for _,key in ipairs({"LOOT_ITEM_SELF_MULTIPLE","LOOT_ITEM_SELF"}) do local p=parseFormat(_G[key]); if p then lootPatterns[#lootPatterns+1]=p end end
     for _,key in ipairs({"LOOT_ITEM_CREATED_SELF_MULTIPLE","LOOT_ITEM_CREATED_SELF"}) do local p=parseFormat(_G[key]); if p then craftPatterns[#craftPatterns+1]=p end end
@@ -379,8 +411,8 @@ events:SetScript("OnEvent",function(_,event,a,b,c,d,e,...)
     elseif event=="UPDATE_MOUSEOVER_UNIT" then rememberUnit("mouseover")
     elseif event=="NAME_PLATE_UNIT_ADDED" then rememberUnit(a)
     elseif event=="PLAYER_DEAD" then death()
-    elseif event=="BOSS_KILL" then boss(a)
-    elseif event=="ENCOUNTER_END" and read(e) and e==1 then boss(a)
+    elseif event=="BOSS_KILL" then boss(a,b)
+    elseif event=="ENCOUNTER_END" and read(e) and e==1 then boss(a,b)
     elseif event=="PVP_MATCH_COMPLETE" then bgFinish(a); if C_Timer then C_Timer.After(1,function() bgFinish(a) end) end
     elseif event=="PVP_MATCH_STATE_CHANGED" then bgState()
     elseif event=="UPDATE_BATTLEFIELD_SCORE" and safe(C_PvP and C_PvP.GetActiveMatchState)==5 then bgFinish()
