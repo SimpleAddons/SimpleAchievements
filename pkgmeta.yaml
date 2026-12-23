@@ -1,0 +1,4 @@
+package-as: SimpleAchievements
+enable-nolib-creation: no
+ignore:
+  - tests
